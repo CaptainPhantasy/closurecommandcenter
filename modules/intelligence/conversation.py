@@ -128,9 +128,22 @@ class Message:
             "metadata": self.metadata,
         }
 
-    def to_api_message(self) -> dict[str, str]:
-        """Format for LLM API messages array (role + content only)."""
-        return {"role": self.role, "content": self.content}
+    def to_api_message(self) -> dict[str, Any]:
+        """Format for the LLM API messages array.
+
+        role + content, plus the fields OpenAI-compatible APIs need so a
+        replayed history keeps its tool context: an assistant message carries
+        its `tool_calls`, and a tool result carries `tool_call_id` (+ `name`).
+        """
+        msg: dict[str, Any] = {"role": self.role, "content": self.content}
+        meta = self.metadata or {}
+        if self.role == "assistant" and meta.get("tool_calls"):
+            msg["tool_calls"] = meta["tool_calls"]
+        if self.role == "tool":
+            msg["tool_call_id"] = meta.get("tool_call_id", "")
+            if meta.get("name"):
+                msg["name"] = meta["name"]
+        return msg
 
 
 @dataclass

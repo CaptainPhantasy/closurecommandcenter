@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import uuid
 from typing import Any
 
 import httpx
@@ -51,6 +52,10 @@ from .workflow import (
     ActivityType,
     TaskStatus,
 )
+
+# Safety bound on tool-call rounds per user turn, so a model that keeps
+# requesting tools cannot loop forever.
+_MAX_TOOL_ROUNDS = 6
 
 # Singleton instances (shared across all requests)
 _store = ConversationStore()
@@ -213,7 +218,9 @@ def mount_intelligence_routes(app: FastAPI) -> None:
                 req_body["tools"] = tools
                 req_body["tool_choice"] = "auto"
 
-            full_response = ""
+            # Tool-call rounds: when the model requests tools we persist the
+            # assistant tool_calls turn plus the tool results, then re-issue the
+            # completion with that history so the model answers from the results.
             workflow_service.start_task(task.task_id)
             workflow_service.log_activity(
                 task.task_id, f"Starting chat with {model_id}",
@@ -224,137 +231,163 @@ def mount_intelligence_routes(app: FastAPI) -> None:
             yield _sse_format({"type": "task_start", "task_id": task.task_id, "session_id": session_id})
 
             try:
-                async with httpx.AsyncClient(timeout=180) as client:
-                    async with client.stream("POST", url, json=req_body, headers=headers) as resp:
-                        if resp.status_code != 200:
-                            err = await resp.aread()
-                            error_msg = f"HTTP {resp.status_code}: {err.decode()[:500]}"
-                            event = SSEEvent.error(error_msg)
-                            await workflow_service.broadcast(task.task_id, event)
-                            yield _sse_format(event)
-                            workflow_service.fail_task(task.task_id, error_msg)
-                            return
+                rounds = 0
+                while True:
+                    full_response = ""
+                    # Tool calls assembled from this round's streaming deltas
+                    tool_calls_buffer: dict[int, dict[str, Any]] = {}
 
-                        # Track tool calls in progress
-                        tool_calls_buffer: dict[int, dict[str, Any]] = {}
-
-                        async for line in resp.aiter_lines():
-                            # Check for cancellation
-                            if task.is_cancelled:
-                                event = SSEEvent.error("Task cancelled by user")
+                    async with httpx.AsyncClient(timeout=180) as client:
+                        async with client.stream("POST", url, json=req_body, headers=headers) as resp:
+                            if resp.status_code != 200:
+                                err = await resp.aread()
+                                error_msg = f"HTTP {resp.status_code}: {err.decode()[:500]}"
+                                event = SSEEvent.error(error_msg)
                                 await workflow_service.broadcast(task.task_id, event)
                                 yield _sse_format(event)
+                                workflow_service.fail_task(task.task_id, error_msg)
                                 return
 
-                            if not line.startswith("data: "):
-                                continue
-                            data_str = line[6:]
-                            if data_str.strip() == "[DONE]":
-                                # Process any remaining tool calls
-                                if tool_calls_buffer:
-                                    for tc in tool_calls_buffer.values():
-                                        tool_name = tc.get("function", {}).get("name", "")
-                                        tool_args_str = tc.get("function", {}).get("arguments", "{}")
-                                        try:
-                                            tool_args = json.loads(tool_args_str)
-                                        except json.JSONDecodeError:
-                                            tool_args = {}
+                            async for line in resp.aiter_lines():
+                                # Check for cancellation
+                                if task.is_cancelled:
+                                    event = SSEEvent.error("Task cancelled by user")
+                                    await workflow_service.broadcast(task.task_id, event)
+                                    yield _sse_format(event)
+                                    return
 
-                                        event = SSEEvent.tool_call(tool_name, tool_args)
-                                        await workflow_service.broadcast(task.task_id, event)
-                                        yield _sse_format(event)
+                                if not line.startswith("data: "):
+                                    continue
+                                data_str = line[6:]
+                                if data_str.strip() == "[DONE]":
+                                    # Some providers end with [DONE] after the
+                                    # tool_calls deltas; handle them below.
+                                    break
 
-                                        tc_result = await _bridge.execute(
-                                            session_id=session_id,
-                                            tool_name=tool_name,
-                                            arguments=tool_args,
-                                            model=model_id,
-                                        )
-                                        result_event = SSEEvent.tool_result(
-                                            tool_name, tc_result.success,
-                                            tc_result.distillation[:2000],
-                                            tc_result.timing_ms,
-                                        )
-                                        await workflow_service.broadcast(task.task_id, result_event)
-                                        yield _sse_format(result_event)
+                                try:
+                                    chunk = json.loads(data_str)
+                                except json.JSONDecodeError:
+                                    continue
 
-                                        workflow_service.log_activity(
-                                            task.task_id,
-                                            f"Tool: {tool_name} ({'ok' if tc_result.success else 'fail'})",
-                                            category=ActivityType.TOOL_RESULT,
-                                        )
-                                break
+                                choice = chunk.get("choices", [{}])[0]
+                                delta = choice.get("delta", {})
 
-                            try:
-                                chunk = json.loads(data_str)
-                            except json.JSONDecodeError:
-                                continue
+                                # Handle content tokens
+                                content = delta.get("content", "")
+                                if content:
+                                    full_response += content
+                                    event = SSEEvent.token(content)
+                                    await workflow_service.broadcast(task.task_id, event)
+                                    yield _sse_format(event)
 
-                            delta = chunk.get("choices", [{}])[0].get("delta", {})
+                                # Handle tool calls (streaming assembly)
+                                if "tool_calls" in delta:
+                                    for tc_delta in delta["tool_calls"]:
+                                        idx = tc_delta.get("index", 0)
+                                        if idx not in tool_calls_buffer:
+                                            tool_calls_buffer[idx] = {
+                                                "id": tc_delta.get("id", ""),
+                                                "function": {"name": "", "arguments": ""},
+                                            }
+                                        if tc_delta.get("id"):
+                                            tool_calls_buffer[idx]["id"] = tc_delta["id"]
+                                        fn = tc_delta.get("function", {})
+                                        if fn.get("name"):
+                                            tool_calls_buffer[idx]["function"]["name"] += fn["name"]
+                                        if fn.get("arguments"):
+                                            tool_calls_buffer[idx]["function"]["arguments"] += fn["arguments"]
 
-                            # Handle content tokens
-                            content = delta.get("content", "")
-                            if content:
-                                full_response += content
-                                event = SSEEvent.token(content)
-                                await workflow_service.broadcast(task.task_id, event)
-                                yield _sse_format(event)
+                                # The model asked for tools: stop reading and run them
+                                if choice.get("finish_reason") == "tool_calls":
+                                    break
 
-                            # Handle tool calls (streaming assembly)
-                            if "tool_calls" in delta:
-                                for tc_delta in delta["tool_calls"]:
-                                    idx = tc_delta.get("index", 0)
-                                    if idx not in tool_calls_buffer:
-                                        tool_calls_buffer[idx] = {
-                                            "id": tc_delta.get("id", ""),
-                                            "function": {"name": "", "arguments": ""},
-                                        }
-                                    if tc_delta.get("id"):
-                                        tool_calls_buffer[idx]["id"] = tc_delta["id"]
-                                    fn = tc_delta.get("function", {})
-                                    if fn.get("name"):
-                                        tool_calls_buffer[idx]["function"]["name"] += fn["name"]
-                                    if fn.get("arguments"):
-                                        tool_calls_buffer[idx]["function"]["arguments"] += fn["arguments"]
+                    if not tool_calls_buffer:
+                        # Plain content answer — nothing to execute
+                        break
 
-                                # Check if tool calls are complete (finish_reason)
-                                finish = chunk.get("choices", [{}])[0].get("finish_reason")
-                                if finish == "tool_calls":
-                                    for tc in tool_calls_buffer.values():
-                                        tool_name = tc.get("function", {}).get("name", "")
-                                        tool_args_str = tc.get("function", {}).get("arguments", "{}")
-                                        try:
-                                            tool_args = json.loads(tool_args_str)
-                                        except json.JSONDecodeError:
-                                            tool_args = {}
+                    rounds += 1
+                    if rounds > _MAX_TOOL_ROUNDS:
+                        error_msg = (
+                            f"Model requested tools {_MAX_TOOL_ROUNDS} times without a final answer; stopping"
+                        )
+                        event = SSEEvent.error(error_msg)
+                        await workflow_service.broadcast(task.task_id, event)
+                        yield _sse_format(event)
+                        workflow_service.fail_task(task.task_id, error_msg)
+                        return
 
-                                        event = SSEEvent.tool_call(tool_name, tool_args)
-                                        await workflow_service.broadcast(task.task_id, event)
-                                        yield _sse_format(event)
+                    # Persist the assistant tool_calls turn so history keeps it
+                    assistant_tool_calls: list[dict[str, Any]] = []
+                    for tc in tool_calls_buffer.values():
+                        tc_id = tc.get("id") or f"call_{uuid.uuid4().hex[:8]}"
+                        tc["id"] = tc_id
+                        assistant_tool_calls.append({
+                            "id": tc_id,
+                            "type": "function",
+                            "function": {
+                                "name": tc["function"]["name"],
+                                "arguments": tc["function"]["arguments"],
+                            },
+                        })
+                    _store.add_message(Message(
+                        role="assistant",
+                        content=full_response,
+                        model=model_id,
+                        session_id=session_id,
+                        metadata={"tool_calls": assistant_tool_calls},
+                    ))
 
-                                        workflow_service.log_activity(
-                                            task.task_id, f"Calling tool: {tool_name}",
-                                            category=ActivityType.TOOL_CALL,
-                                        )
+                    for tc, api_tc in zip(tool_calls_buffer.values(), assistant_tool_calls):
+                        tool_name = tc["function"]["name"]
+                        try:
+                            tool_args = json.loads(tc["function"]["arguments"] or "{}")
+                        except json.JSONDecodeError:
+                            tool_args = {}
 
-                                        result = await _bridge.execute(
-                                            session_id=session_id,
-                                            tool_name=tool_name,
-                                            arguments=tool_args,
-                                            model=model_id,
-                                        )
+                        event = SSEEvent.tool_call(tool_name, tool_args)
+                        await workflow_service.broadcast(task.task_id, event)
+                        yield _sse_format(event)
 
-                                        result_event = SSEEvent.tool_result(
-                                            tool_name, result.success,
-                                            result.distillation[:2000],
-                                            result.timing_ms,
-                                        )
-                                        await workflow_service.broadcast(task.task_id, result_event)
-                                        yield _sse_format(result_event)
+                        workflow_service.log_activity(
+                            task.task_id, f"Calling tool: {tool_name}",
+                            category=ActivityType.TOOL_CALL,
+                        )
 
-                                    tool_calls_buffer.clear()
+                        result = await _bridge.execute(
+                            session_id=session_id,
+                            tool_name=tool_name,
+                            arguments=tool_args,
+                            model=model_id,
+                        )
 
-                # Store assistant response
+                        result_event = SSEEvent.tool_result(
+                            tool_name, result.success,
+                            result.distillation[:2000],
+                            result.timing_ms,
+                        )
+                        await workflow_service.broadcast(task.task_id, result_event)
+                        yield _sse_format(result_event)
+
+                        workflow_service.log_activity(
+                            task.task_id,
+                            f"Tool: {tool_name} ({'ok' if result.success else 'fail'})",
+                            category=ActivityType.TOOL_RESULT,
+                        )
+
+                        # Persist the tool result so the model's next turn sees it
+                        tool_content = result.distillation[:2000] if result.success else (result.error or "tool failed")
+                        _store.add_message(Message(
+                            role="tool",
+                            content=tool_content,
+                            model=model_id,
+                            session_id=session_id,
+                            metadata={"tool_call_id": api_tc["id"], "name": tool_name},
+                        ))
+
+                    # Follow-up completion with the full, tool-aware history
+                    req_body["messages"] = _store.get_api_messages(session_id)
+
+                # Store final assistant response
                 if full_response:
                     _store.add_message(Message(
                         role="assistant",
