@@ -1,9 +1,18 @@
 """Tests for Workspace Editor backend APIs (BETA-04 functional)."""
 
 import os
+import sys
+from pathlib import Path
+
 import pytest
 
 from fastapi.testclient import TestClient
+
+# Plain `pytest tests/...` (no pytest config, no tests/__init__.py) prepends
+# tests/ — not the repo root — to sys.path, so `server` would be unimportable.
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 from server import app
 

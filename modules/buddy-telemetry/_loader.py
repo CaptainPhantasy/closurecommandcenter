@@ -51,4 +51,5 @@ Alert = schema.Alert
 RecommendedAction = schema.RecommendedAction
 EventType = schema.EventType
 MonitorEvent = schema.MonitorEvent
+MemoryCandidate = schema.MemoryCandidate
 

@@ -1,4 +1,14 @@
+import sys
+from pathlib import Path
+
 from fastapi.testclient import TestClient
+
+# Plain `pytest tests/test_record_replay.py` prepends tests/, not the repo
+# root, to sys.path; insert it so `server` imports under any invocation style.
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
 from server import app
 
 

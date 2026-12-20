@@ -160,9 +160,37 @@ _PYTHON_ERROR_RE = re.compile(
     r'^(?P<type>TypeError|NameError|ValueError|KeyError|IndexError|AttributeError|ImportError|ModuleNotFoundError|SyntaxError|RuntimeError):\s*(?P<message>.+)',
     re.MULTILINE,
 )
-_BUILD_ERROR_RE = re.compile(r'(?P<file>[^\s:]+):(?P<line>\d+):\s*(?:error:)?\s*(?P<message>.+)', re.MULTILINE)
+# Source-file-ish token: optional ./ or ../, directories, then a name with an
+# extension — e.g. "src/app.py", ".\src\app.c", "main.go".
+_SRC_FILE = r"(?:(?:\.{1,2})?[\\/])?(?:[\w.-]+[\\/])*[\w.-]+\.[A-Za-z]\w*"
+# Compiler/lint "file:line: message". A timestamped log line such as
+# "12:34:56 worker started" must NOT match, so the file must look like a source
+# path, OR the message must open with an explicit error marker (error:/fatal:/
+# make's ***). Purely numeric "files" (clock digits) never qualify.
+_BUILD_ERROR_RE = re.compile(
+    rf"(?P<file>{_SRC_FILE}):(?P<line>\d+):\s*(?P<message>.+)"
+    r"|(?P<kfile>(?!\d+(?:\.\d+)?$)[^\s:]+):(?P<kline>\d+):\s*(?:(?:error|fatal)\b:?\s*|\*\*\*\s*)(?P<kmessage>.+)",
+    re.MULTILINE | re.IGNORECASE,
+)
+# An error only flips a *ready* session to "error" when it sits in this many of
+# the most recent lines; an old failure that has since been fixed must not pin
+# the session in "error" forever (detect_state uses a similar tail window).
+_ERROR_RECENT_LINES = 40
 _TEST_PASS_RE = re.compile(r'(\d+)\s+passed', re.MULTILINE)
 _TEST_FAIL_RE = re.compile(r'(\d+)\s+failed', re.MULTILINE)
+
+
+def _recent_window_start(text: str, lines: int) -> int:
+    """Index where the last `lines` lines of `text` begin (0 when shorter)."""
+    pos = len(text)
+    for _ in range(max(lines, 0)):
+        if pos <= 0:
+            return 0
+        nl = text.rfind("\n", 0, pos - 1) if pos > 0 else -1
+        if nl < 0:
+            return 0
+        pos = nl + 1
+    return pos
 
 
 def analyze_structured(
@@ -179,7 +207,11 @@ def analyze_structured(
     for match in _TRACEBACK_RE.finditer(clean):
         errors.append({"file": match.group("file"), "line": int(match.group("line")), "message": python_message})
     for match in _BUILD_ERROR_RE.finditer(clean):
-        item = {"file": match.group("file"), "line": int(match.group("line")), "message": match.group("message").strip()}
+        item = {
+            "file": match.group("file") or match.group("kfile"),
+            "line": int(match.group("line") or match.group("kline")),
+            "message": (match.group("message") or match.group("kmessage") or "").strip(),
+        }
         if item not in errors:
             errors.append(item)
     pass_match = _TEST_PASS_RE.search(clean)
@@ -187,7 +219,13 @@ def analyze_structured(
     tests = None
     if pass_match or fail_match:
         tests = {"passed": int(pass_match.group(1)) if pass_match else 0, "failed": int(fail_match.group(1)) if fail_match else 0}
-    if errors and state == "ready":
+    # Only an error inside the recent tail flips a ready session to "error";
+    # older errors stay reported in `errors` but no longer pin the state.
+    recent_from = _recent_window_start(clean, _ERROR_RECENT_LINES)
+    recent_error = any(m.start() >= recent_from for m in _TRACEBACK_RE.finditer(clean)) or any(
+        m.start() >= recent_from for m in _BUILD_ERROR_RE.finditer(clean)
+    )
+    if recent_error and state == "ready":
         state = "error"
     last_line = clean.rstrip("\n").split("\n")[-1] if clean else ""
     return {"state": state, "errors": errors, "tests": tests, "hint": generate_hint(state, "session", last_line)}
