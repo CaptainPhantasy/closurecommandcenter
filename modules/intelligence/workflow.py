@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import sqlite3
 import uuid
 from dataclasses import dataclass, field
@@ -209,6 +210,33 @@ def _uid() -> str:
 
 _ACT_DB_DIR = Path(__file__).resolve().parent.parent.parent / "data"
 _ACT_DB_PATH = _ACT_DB_DIR / "intelligence.db"
+_logger = logging.getLogger(__name__)
+
+_ACT_SCHEMA = """
+CREATE TABLE IF NOT EXISTS activity_log (
+    id          TEXT PRIMARY KEY,
+    task_id     TEXT,
+    session_id  TEXT,
+    message     TEXT,
+    category    TEXT,
+    meta        TEXT,
+    created_at  REAL
+)
+"""
+
+
+def _open_activity_db() -> sqlite3.Connection:
+    """Open the activity DB, creating the schema on first use.
+
+    Nothing else in the module ever created `activity_log`, so every insert
+    failed silently with "no such table". Creating it here (idempotent) makes
+    persistence actually work while keeping the fire-and-forget contract.
+    """
+    _ACT_DB_DIR.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(_ACT_DB_PATH))
+    conn.execute(_ACT_SCHEMA)
+    conn.commit()
+    return conn
 
 
 def _persist_activity(
@@ -222,8 +250,7 @@ def _persist_activity(
 ) -> None:
     """Write an activity log entry to SQLite. Non-blocking — fire-and-forget."""
     try:
-        _ACT_DB_DIR.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(_ACT_DB_PATH))
+        conn = _open_activity_db()
         try:
             conn.execute(
                 "INSERT INTO activity_log (id, task_id, session_id, message, category, meta, created_at) "
@@ -233,15 +260,15 @@ def _persist_activity(
             conn.commit()
         finally:
             conn.close()
-    except Exception:
-        # Persistence failure must not break the service
-        pass
+    except Exception as exc:
+        # Persistence failure must not break the service, but it must be visible.
+        _logger.warning("activity_log write failed for task %s: %s", task_id, exc)
 
 
 def load_activities(task_id: str, limit: int = 100) -> list[dict[str, Any]]:
     """Load persisted activity entries for a task from SQLite."""
     try:
-        conn = sqlite3.connect(str(_ACT_DB_PATH))
+        conn = _open_activity_db()
         conn.row_factory = sqlite3.Row
         try:
             rows = conn.execute(
