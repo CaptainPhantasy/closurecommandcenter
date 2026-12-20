@@ -38,6 +38,8 @@ ATerm action map:
 from __future__ import annotations
 
 import json
+import json
+import os
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -47,8 +49,9 @@ import httpx
 from .models import get_model, ModelTier, ModelCapability
 from .hook_engine import HookEngine, HookContext, HookPhase
 
-# ATerm HTTP API
-ATERM_BASE = "http://localhost:9600"
+# Kernel /api/do endpoint (server.py serves it on 11527). The legacy
+# localhost:9600 ATerm no longer exists; override with ATERM_BASE if needed.
+ATERM_BASE = os.environ.get("ATERM_BASE", "http://localhost:11527").rstrip("/")
 
 
 # ---------------------------------------------------------------------------
@@ -367,22 +370,31 @@ TOOL_ACTION_MAP: dict[str, str] = {
     "terminal_bridge": "bridge",
 }
 
-# Parameter name mapping: GLM param → ATerm param
-PARAM_MAP: dict[str, str] = {
-    "command": "cmd",
-    "text": "text",
-    "query": "query",
-    "lines": "lines",
-    "label": "label",
-    "expected": "expected",
-    "actions": "actions",
-    "trigger": "trigger",
-    "response": "response",
-    "url": "url",
-    "action": "action",
-    "cwd": "cwd",
-    "name": "name",
+# Argument translation: GLM tool params → Kernel /api/do contract.
+#
+# /api/do (server.py `aterm_do`) expects:
+#   action   – the mapped action name (always set by ToolBridge)
+#   session  – the session NAME, required by every action except list/create
+#   input    – the text an action acts on (run/answer/note/search/... )
+#   command  – only `create` (initial shell); `cwd` is sent as `directory`
+#   limit    – `read` page size (the tool calls it `lines`)
+#
+# The tool definitions expose `id` as the terminal handle, so id and name
+# both resolve to `session`. Per-action input source, in priority order:
+_INPUT_SOURCES_BY_ACTION: dict[str, tuple[str, ...]] = {
+    "run": ("command", "text"),
+    "answer": ("text", "command"),
+    "note": ("text",),
+    "broadcast": ("text",),
+    "search": ("query", "text"),
+    "checkpoint": ("label", "text"),
+    "record": ("action", "text"),
+    "verify": ("expected", "command"),
+    "batch": ("actions",),
+    "automate": ("trigger", "text"),
 }
+# Extra /api/do fields that pass through unchanged when the model supplies them.
+_PASSTHROUGH_FIELDS: tuple[str, ...] = ("cron_expression", "wait_until", "timeout", "auto_start")
 
 
 @dataclass
@@ -478,11 +490,48 @@ class ToolBridge:
         )
 
     def _translate_args(self, action: str, args: dict[str, Any]) -> dict[str, Any]:
-        """Map GLM function args to ATerm /api/do args."""
+        """Map GLM function args to the Kernel /api/do contract.
+
+        `action` is always the mapped /api/do action and can never be
+        overridden by a tool argument (terminal_record's `action` is its
+        input). Session-addressed actions get `session` from the tool's
+        `id` (or `name`); `input` carries the action's text; `create`
+        alone sends `command` (+ `directory` from `cwd`).
+        """
         aterm_args: dict[str, Any] = {"action": action}
-        for key, val in args.items():
-            mapped_key = PARAM_MAP.get(key, key)
-            aterm_args[mapped_key] = val
+        if action == "list":
+            return aterm_args
+
+        if action == "create":
+            if args.get("command") is not None:
+                aterm_args["command"] = args["command"]
+            if args.get("name"):
+                aterm_args["session"] = args["name"]
+            if args.get("cwd"):
+                aterm_args["directory"] = args["cwd"]
+        else:
+            session = args.get("id") or args.get("name") or args.get("session")
+            if session:
+                aterm_args["session"] = session
+
+        if action == "read":
+            if args.get("lines") is not None:
+                aterm_args["limit"] = args["lines"]
+        elif action == "history":
+            if args.get("lines") is not None:
+                aterm_args["lines"] = args["lines"]
+
+        for source in _INPUT_SOURCES_BY_ACTION.get(action, ()):
+            value = args.get(source)
+            if value in (None, ""):
+                continue
+            # batch expects a JSON array string as its input
+            aterm_args["input"] = json.dumps(value) if isinstance(value, (list, dict)) else str(value)
+            break
+
+        for key in _PASSTHROUGH_FIELDS:
+            if args.get(key) is not None:
+                aterm_args[key] = args[key]
         return aterm_args
 
     async def _call_aterm(self, action: str, args: dict[str, Any]) -> str:
