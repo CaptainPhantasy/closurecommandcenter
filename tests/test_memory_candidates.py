@@ -7,7 +7,7 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "modules", "buddy-telemetry"))
 
-from schema import (
+from _loader import (
     SourceRef,
     SessionState,
     SessionStatus,
@@ -20,6 +20,8 @@ from schema import (
     EventType,
     MemoryCandidate,
 )
+# Import the schema through the shared loader (as memory.py and every sibling
+# does) so isinstance checks see one class hierarchy, not a duplicate one.
 from memory import generate_candidates
 
 

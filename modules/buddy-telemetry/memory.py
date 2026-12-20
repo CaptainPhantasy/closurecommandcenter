@@ -14,7 +14,7 @@ import time
 from dataclasses import dataclass
 from typing import Optional
 
-from schema import (
+from _loader import (
     Alert,
     HealthGrade,
     MemoryCandidate,
