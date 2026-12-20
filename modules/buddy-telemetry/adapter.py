@@ -141,5 +141,7 @@ def fetch_health(
     """Check /api/health. Returns True if 200, False otherwise."""
     url = f"http://{host}:{port}/api/health"
     data, _ = _http_get(url, timeout)
-    return data is not None and data.get("status") == "ok"
+    # Never raise on an unexpected-but-valid JSON shape (array/scalar): the
+    # adapter promises a False/stale fallback, not an AttributeError.
+    return isinstance(data, dict) and data.get("status") == "ok"
 
